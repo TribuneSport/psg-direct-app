@@ -27,7 +27,12 @@ async function redisCommand(command: (string | number)[]) {
   return json?.result;
 }
 
-async function cached<T>(key: string, ttlSeconds: number, loader: () => Promise<T>): Promise<T> {
+async function cached<T>(
+  key: string,
+  ttlSeconds: number,
+  loader: () => Promise<T>,
+  nullTtlSeconds = 60
+): Promise<T> {
   const fullKey = `psg:cache:${key}`;
   const now = Date.now();
 
@@ -50,8 +55,8 @@ async function cached<T>(key: string, ttlSeconds: number, loader: () => Promise<
   }
 
   const value = await loader();
-  // Un échec (null) n'est gardé que 60 secondes pour réessayer vite.
-  const ttl = value === null ? Math.min(ttlSeconds, 60) : ttlSeconds;
+  // Un échec (null) est gardé moins longtemps, pour réessayer sans gaspiller les quotas.
+  const ttl = value === null ? Math.min(ttlSeconds, nullTtlSeconds) : ttlSeconds;
 
   memoryCache.set(fullKey, { expires: now + ttl * 1000, value });
 
@@ -138,19 +143,32 @@ async function fromFootballData(code: string): Promise<Row[]> {
 
 /* ---------------- Highlightly ---------------- */
 
-async function highlightly(path: string, ttlSeconds: number) {
-  return cached<any>(`hl:${path}`, ttlSeconds, async () => {
-    const response = await fetch(`${HIGHLIGHTLY_URL}${path}`, {
-      headers: { "x-rapidapi-key": HIGHLIGHTLY_API_KEY as string },
-      cache: "no-store",
-    });
+async function highlightly(path: string, ttlSeconds: number, cacheSuffix = "") {
+  return cached<any>(
+    `hl:${path}${cacheSuffix}`,
+    ttlSeconds,
+    async () => {
+      try {
+        const response = await fetch(`${HIGHLIGHTLY_URL}${path}`, {
+          headers: { "x-rapidapi-key": HIGHLIGHTLY_API_KEY as string },
+          cache: "no-store",
+        });
 
-    if (!response.ok) {
-      throw new Error(`Highlightly ${response.status}`);
-    }
+        if (!response.ok) return null;
+        return await response.json();
+      } catch {
+        return null;
+      }
+    },
+    900
+  );
+}
 
-    return response.json();
-  });
+// La clé change chaque soir à 23h30 (heure de Paris), après les matchs :
+// le classement de la Ligue 2 n'est demandé qu'UNE FOIS par jour (la 1re ouverture qui suit).
+function standingsDayKey() {
+  const shifted = new Date(Date.now() - (23 * 60 + 30) * 60000);
+  return shifted.toLocaleDateString("en-CA", { timeZone: "Europe/Paris" });
 }
 
 function asList(json: any): any[] {
@@ -168,7 +186,7 @@ function currentSeason() {
 async function findLeague(name: string, countryCode: string, debug: any) {
   const json = await highlightly(
     `/football/leagues?leagueName=${encodeURIComponent(name)}&countryCode=${countryCode}&limit=20`,
-    86400
+    7 * 86400
   );
   debug.leagues = json;
 
@@ -232,7 +250,8 @@ async function fromHighlightly(
 
   const json = await highlightly(
     `/football/standings?leagueId=${found.id}&season=${currentSeason()}`,
-    21600 // le classement change seulement après les matchs : 1 requête toutes les 6 h
+    36 * 3600,
+    `:${standingsDayKey()}` // 1 seule requête par jour, après les matchs
   );
   debug.standings = json;
 
