@@ -4,6 +4,7 @@ export const dynamic = "force-dynamic";
 
 const FOOTBALL_DATA_API_KEY = process.env.FOOTBALL_DATA_API_KEY;
 const HIGHLIGHTLY_API_KEY = process.env.HIGHLIGHTLY_API_KEY;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const PSG_ID = "524";
 const PSG_NAME = /paris|psg/i;
 
@@ -69,6 +70,25 @@ async function cached<T>(
   }
 
   return value;
+}
+
+
+// Lit le cache sans rien demander à personne (renvoie null si rien n'est gardé).
+async function peekCache<T>(key: string): Promise<T | null> {
+  const fullKey = `psg:cache:${key}`;
+  const inMemory = memoryCache.get(fullKey);
+  if (inMemory && inMemory.expires > Date.now()) return inMemory.value as T;
+
+  if (REDIS_URL && REDIS_TOKEN) {
+    try {
+      const raw = await redisCommand(["GET", fullKey]);
+      if (raw) return JSON.parse(raw) as T;
+    } catch {
+      /* ignoré */
+    }
+  }
+
+  return null;
 }
 
 /* ---------------- Football-Data : choix du match ---------------- */
@@ -264,6 +284,97 @@ function parseStats(json: any, psgIsHome: boolean) {
   return rows.length ? rows : null;
 }
 
+
+/* ---------------- « Temps forts » rédigés par Gemini (à partir des faits uniquement) ---------------- */
+
+const GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
+
+function personName(value: any): string {
+  if (!value) return "";
+  if (typeof value === "string") return value;
+  return value?.name || value?.displayName || "";
+}
+
+// Chez Highlightly, "player" est le joueur qui SORT et "substituted" celui qui ENTRE.
+function summarizeEvents(raw: any[], maxMinute = 200) {
+  return raw
+    .filter((e) => (parseInt(String(e?.time ?? "0").replace(/[^0-9]/g, ""), 10) || 0) <= maxMinute)
+    .map((e) => ({
+      minute: e?.time,
+      type: e?.type,
+      equipe: e?.team?.name,
+      joueur: personName(e?.player),
+      passeur: personName(e?.assist) || null,
+      joueur_entrant: e?.substituted ? personName(e.substituted) : null,
+    }));
+}
+
+async function loadEvents(id: number, status: string) {
+  const json = await cached<any>(
+    `hl-events:${id}`,
+    status === "PAUSED" ? 300 : status === "FINISHED" ? 86400 : 90,
+    async () => {
+      try {
+        return await highlightly(`/football/events/${id}`);
+      } catch {
+        return null;
+      }
+    },
+    300
+  );
+
+  return json ? asList(json) : [];
+}
+
+async function generateRecap(kind: "halftime" | "fulltime", facts: any) {
+  if (!GEMINI_API_KEY) return null;
+
+  const prompt = `Tu es journaliste sportif pour une application de fans du Paris Saint-Germain.
+Rédige les TEMPS FORTS ${kind === "halftime" ? "de la première période" : "du match"} en 4 à 6 phrases courtes.
+
+RÈGLES STRICTES :
+- Utilise UNIQUEMENT les faits du JSON ci-dessous.
+- Cite les buts avec le buteur et la minute, puis les cartons importants.
+- Résume l'équilibre du jeu avec les statistiques fournies (possession, tirs cadrés, xG, grosses occasions) si elles sont présentes.
+- N'invente aucune action, aucun geste, aucune citation, aucune information absente du JSON.
+- Pas d'emoji. Style journalistique, factuel et vivant, en français.
+
+Réponds UNIQUEMENT avec un JSON : {"title": "...", "text": "..."}
+
+FAITS :
+${JSON.stringify(facts, null, 2)}`;
+
+  for (const model of GEMINI_MODELS) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: "application/json", temperature: 0.3 },
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      if (response.status === 429) return null; // quota atteint
+      continue;
+    }
+
+    try {
+      const json = await response.json();
+      const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
+      if (parsed?.title && parsed?.text) return { title: String(parsed.title), text: String(parsed.text) };
+    } catch {
+      /* modèle suivant */
+    }
+  }
+
+  return null;
+}
+
 /* ---------------- Route ---------------- */
 
 // GET /api/match-center (ajoutez ?debug=1 pour voir les réponses brutes)
@@ -298,12 +409,18 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ matchCenter: null });
     }
 
-    const phase = live ? "LIVE" : match.status === "FINISHED" ? "FINISHED" : "UPCOMING";
+    const isPaused = live?.status === "PAUSED";
+    const phase = isPaused ? "HALFTIME" : live ? "LIVE" : match.status === "FINISHED" ? "FINISHED" : "UPCOMING";
     const msToKickoff = new Date(match.utcDate).getTime() - Date.now();
     const psgIsHome = String(match?.homeTeam?.id) === PSG_ID;
+    const homeName = match?.homeTeam?.shortName || match?.homeTeam?.name;
+    const awayName = match?.awayTeam?.shortName || match?.awayTeam?.name;
 
     let lineups: any = null;
     let stats: any = null;
+    let statsHalftime: any = null;
+    let recapHalftime: any = null;
+    let recapFulltime: any = null;
 
     // Compositions : seulement dans les 75 minutes avant le coup d'envoi, puis une fois pour toutes.
     if (phase !== "UPCOMING" || msToKickoff < 75 * 60000) {
@@ -325,21 +442,69 @@ export async function GET(request: NextRequest) {
           600
         );
 
-        // Statistiques : une seule requête, une fois le match terminé.
+        const loadStats = async () => {
+          try {
+            const json = await highlightly(`/football/statistics/${id}`);
+            if (wantsDebug) debug.statistics = json;
+            return parseStats(json, psgIsHome);
+          } catch {
+            return null;
+          }
+        };
+
+        // Statistiques de la mi-temps : 1 requête, pendant la pause ; ensuite on relit la copie gardée.
+        if (phase !== "UPCOMING") {
+          const htKey = `hl-stats-ht-parsed:${id}`;
+          statsHalftime = isPaused
+            ? await cached<any>(htKey, 12 * 3600, loadStats, 120)
+            : await peekCache<any>(htKey);
+        }
+
+        // Statistiques de fin de match : 1 requête, une fois le match terminé.
         if (phase === "FINISHED") {
-          stats = await cached<any>(
-            `hl-stats-parsed:${id}`,
+          stats = await cached<any>(`hl-stats-parsed:${id}`, 24 * 3600, loadStats, 300);
+        }
+
+        // « Temps forts » : rédigés une seule fois à la mi-temps et une seule fois à la fin.
+        const score = match?.score?.fullTime ?? {};
+        const half = match?.score?.halfTime ?? {};
+
+        if (isPaused) {
+          recapHalftime = await cached<any>(
+            `recap-ht:${id}`,
+            12 * 3600,
+            async () =>
+              generateRecap("halftime", {
+                competition: match?.competition?.name,
+                domicile: homeName,
+                exterieur: awayName,
+                score_mi_temps: `${half?.home ?? 0}-${half?.away ?? 0}`,
+                evenements: summarizeEvents(await loadEvents(id, "PAUSED"), 50),
+                statistiques_premiere_periode: statsHalftime,
+              }),
+            120
+          );
+        } else {
+          recapHalftime = await peekCache<any>(`recap-ht:${id}`);
+        }
+
+        const sinceKickoff = -msToKickoff;
+
+        if (phase === "FINISHED" && (stats || sinceKickoff > 150 * 60000)) {
+          recapFulltime = await cached<any>(
+            `recap-ft:${id}`,
             24 * 3600,
-            async () => {
-              try {
-                const json = await highlightly(`/football/statistics/${id}`);
-                if (wantsDebug) debug.statistics = json;
-                return parseStats(json, psgIsHome);
-              } catch {
-                return null;
-              }
-            },
-            300
+            async () =>
+              generateRecap("fulltime", {
+                competition: match?.competition?.name,
+                domicile: homeName,
+                exterieur: awayName,
+                score_final: `${score?.home ?? 0}-${score?.away ?? 0}`,
+                score_mi_temps: `${half?.home ?? 0}-${half?.away ?? 0}`,
+                evenements: summarizeEvents(await loadEvents(id, "FINISHED")),
+                statistiques_du_match: stats,
+              }),
+            120
           );
         }
       }
@@ -348,10 +513,13 @@ export async function GET(request: NextRequest) {
     const payload = {
       matchId: match.id,
       phase,
-      homeTeam: match?.homeTeam?.shortName || match?.homeTeam?.name,
-      awayTeam: match?.awayTeam?.shortName || match?.awayTeam?.name,
+      homeTeam: homeName,
+      awayTeam: awayName,
       lineups,
       stats,
+      statsHalftime,
+      recapHalftime,
+      recapFulltime,
     };
 
     return NextResponse.json(
