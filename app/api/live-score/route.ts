@@ -257,16 +257,27 @@ function eventSortKey(event: any): number {
 }
 
 // Commentaires écrits à partir des événements : aucune invention possible.
+// Chaque ligne a une clé stable (« key ») qui sert à ne notifier qu'une seule fois.
 function buildCommentary(rawEvents: any[], match: any) {
   const psgIsHome = String(match?.homeTeam?.id) === PSG_ID;
   const score = getScore(match);
-  const items: Array<{ minute: string; icon: string; kind: string; text: string }> = [];
+  const half = match?.score?.halfTime;
+  const items: Array<{
+    key: string;
+    sort: number;
+    minute: string;
+    icon: string;
+    kind: string;
+    team: "psg" | "opponent" | "none";
+    text: string;
+  }> = [
+    { key: "start", sort: -1, minute: "0'", icon: "🟢", kind: "start", team: "none", text: "Coup d'envoi du match." },
+  ];
+
   const sorted = [...rawEvents].sort((a, b) => eventSortKey(a) - eventSortKey(b));
 
   let home = 0;
   let away = 0;
-
-  items.push({ minute: "0'", icon: "🟢", kind: "start", text: "Coup d'envoi du match." });
 
   sorted.forEach((event, index) => {
     const type = String(event?.type ?? event?.event ?? "").toLowerCase();
@@ -278,47 +289,49 @@ function buildCommentary(rawEvents: any[], match: any) {
     const minute = eventMinute(event) || "";
     const variant = (eventSortKey(event) + index * 2) % 3;
 
-    if (type.includes("sub")) {
+    const add = (kind: string, icon: string, text: string) =>
       items.push({
+        key: `${type}|${eventSortKey(event)}|${player}|${personName(event?.substituted)}`,
+        sort: eventSortKey(event),
         minute,
-        icon: "🔄",
-        kind: "substitution",
-        text: `Changement pour ${label} : ${personName(event?.substituted)} remplace ${player}.`,
+        icon,
+        kind,
+        team: isPsg ? "psg" : "opponent",
+        text,
       });
+
+    if (type.includes("sub")) {
+      add("substitution", "🔄", `Changement pour ${label} : ${personName(event?.substituted)} remplace ${player}.`);
       return;
     }
 
     if (type.includes("var")) {
-      items.push({
-        minute,
-        icon: "📺",
-        kind: "var",
-        text: type.includes("penalt")
-          ? `La VAR intervient : décision de penalty pour ${label}.`
-          : "La VAR intervient.",
-      });
+      add(
+        "var",
+        "📺",
+        type.includes("penalt") ? `La VAR intervient : décision de penalty pour ${label}.` : "La VAR intervient."
+      );
       return;
     }
 
     if (type.includes("miss") && type.includes("penalt")) {
-      items.push({ minute, icon: "❌", kind: "miss", text: `Penalty manqué par ${player} (${label}) !` });
+      add("miss", "❌", `Penalty manqué par ${player} (${label}) !`);
       return;
     }
 
     if (type.includes("red")) {
-      items.push({
-        minute,
-        icon: "🟥",
-        kind: "red",
-        text: type.includes("yellow")
+      add(
+        "red",
+        "🟥",
+        type.includes("yellow")
           ? `Deuxième carton jaune, donc rouge pour ${player} (${label}).`
-          : `Carton rouge ! ${player} (${label}) est expulsé.`,
-      });
+          : `Carton rouge ! ${player} (${label}) est expulsé.`
+      );
       return;
     }
 
     if (type.includes("yellow")) {
-      items.push({ minute, icon: "🟨", kind: "yellow", text: `Carton jaune pour ${player} (${label}).` });
+      add("yellow", "🟨", `Carton jaune pour ${player} (${label}).`);
       return;
     }
 
@@ -349,24 +362,42 @@ function buildCommentary(rawEvents: any[], match: any) {
           ][variant] + `${assist ? ` Passe décisive de ${assist}.` : ""} ${scoreText}`;
       }
 
-      items.push({ minute, icon: "⚽", kind: "goal", text });
+      add("goal", "⚽", text);
     }
   });
 
-  if (match.status === "PAUSED") {
-    items.push({ minute: "MT", icon: "⏸", kind: "half-time", text: `Mi-temps : ${score.home}-${score.away}.` });
+  // La mi-temps reste affichée tout le reste du match.
+  if (typeof half?.home === "number" && typeof half?.away === "number") {
+    items.push({
+      key: "half-time",
+      sort: 45.5,
+      minute: "MT",
+      icon: "⏸",
+      kind: "half-time",
+      team: "none",
+      text: `Mi-temps : ${half.home}-${half.away}.`,
+    });
   }
 
   if (match.status === "FINISHED") {
     items.push({
+      key: "end",
+      sort: 999,
       minute: "FIN",
       icon: "🏁",
       kind: "end",
+      team: "none",
       text: `Fin du match : ${getTeamName(match.homeTeam)} ${score.home}-${score.away} ${getTeamName(match.awayTeam)}.`,
     });
   }
 
-  return items;
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => a.item.sort - b.item.sort || a.index - b.index)
+    .map(({ item }) => {
+      const { sort, ...rest } = item;
+      return rest;
+    });
 }
 
 async function loadHighlightlyEvents(match: any, isLive: boolean, debug: any) {
@@ -375,11 +406,11 @@ async function loadHighlightlyEvents(match: any, isLive: boolean, debug: any) {
   const id = await findHighlightlyMatchId(match, debug);
   if (!id) return null;
 
-  // En direct : rafraîchi toutes les 3 minutes (≈ 37 requêtes pour un match entier,
-  // pour un quota de 100/jour). Match terminé : gardé 24 h (1 seule requête).
+  // En direct : rafraîchi toutes les 90 s (≈ 65 requêtes pour un match entier), toutes les 5 min
+  // à la mi-temps. Match terminé : gardé 24 h. Quota Highlightly gratuit : 100 requêtes/jour.
   const json = await cached<any>(
     `hl-events:${id}`,
-    isLive ? 180 : 86400,
+    isLive ? (match.status === "PAUSED" ? 300 : 90) : 86400,
     async () => {
       try {
         return await highlightly(`/football/events/${id}`);
